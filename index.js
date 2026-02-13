@@ -4,164 +4,129 @@ const cors = require("cors");
 const { Server } = require("socket.io");
 
 const app = express();
+const server = http.createServer(app);
 
-// ============================
-// CONFIG
-// ============================
 const PORT = process.env.PORT || 3000;
 
-// Se quiser travar por domínio depois, você coloca o domínio do GitHub Pages aqui.
-// Por enquanto, liberado pra facilitar teste.
+// Libera geral pra teste (depois dá pra travar no seu domínio do GitHub Pages)
 app.use(cors({ origin: true, credentials: true }));
 
 app.get("/", (req, res) => {
   res.send("Broken Mirror Server is running ✅");
 });
 
-const server = http.createServer(app);
-
 const io = new Server(server, {
-  cors: { origin: true, credentials: true }
+  cors: { origin: true, credentials: true },
 });
 
-// ============================
-// HELPERS
-// ============================
-function sanitizeText(str) {
-  // remove < > pra evitar HTML no chat
-  return String(str || "")
-    .replace(/</g, "")
-    .replace(/>/g, "")
-    .slice(0, 280);
-}
+const players = {}; // { socketId: { id, name, room, x, y, dir, characterKey } }
 
 function safeRoomName(room) {
-  // só deixa letras, números, _ e -
-  return String(room || "salaPrincipal").replace(/[^\w-]/g, "").slice(0, 40);
+  return String(room || "salaPrincipal")
+    .replace(/[^\w-]/g, "")
+    .slice(0, 40);
 }
 
-// ============================
-// SOCKET.IO
-// ============================
 io.on("connection", (socket) => {
-  // estado do cliente
-  socket.data.playerName = "player";
-  socket.data.room = "salaPrincipal";
+  // cria player padrão
+  players[socket.id] = {
+    id: socket.id,
+    name: "player",
+    room: "salaPrincipal",
+    x: 200,
+    y: 450,
+    dir: "frente",
+    characterKey: "manequim",
+  };
 
   // entra na sala padrão
-  socket.join(socket.data.room);
+  socket.join(players[socket.id].room);
 
-  socket.emit("server:hello", {
-    id: socket.id,
-    room: socket.data.room
-  });
+  // manda lista inicial pra quem conectou
+  socket.emit(
+    "players:list",
+    Object.values(players).filter((p) => p.room === players[socket.id].room)
+  );
 
-  // --------------------------
-  // SET NAME
-  // --------------------------
-  socket.on("player:setName", (name) => {
-    socket.data.playerName = sanitizeText(name).slice(0, 16) || "player";
-    socket.emit("player:nameOk", socket.data.playerName);
-  });
+  // avisa outros da sala
+  socket.to(players[socket.id].room).emit("player:joined", players[socket.id]);
 
-  // --------------------------
-  // JOIN ROOM (troca de sala)
-  // --------------------------
+  // trocar de sala
   socket.on("room:join", (roomRaw) => {
-    const newRoom = safeRoomName(roomRaw);
+    const room = safeRoomName(roomRaw);
+    const me = players[socket.id];
+    if (!me) return;
 
-    if (newRoom === socket.data.room) return;
+    const oldRoom = me.room;
+    if (oldRoom === room) return;
 
-    // sai da sala antiga
-    socket.leave(socket.data.room);
+    // sai da sala antiga e avisa que saiu
+    socket.leave(oldRoom);
+    socket.to(oldRoom).emit("player:left", socket.id);
 
     // entra na nova
-    socket.data.room = newRoom;
-    socket.join(newRoom);
+    me.room = room;
+    socket.join(room);
 
-    socket.emit("room:joined", { room: newRoom });
+    // manda lista da sala nova
+    socket.emit(
+      "players:list",
+      Object.values(players).filter((p) => p.room === room)
+    );
 
-    // avisa sala nova (útil pro voice)
-    socket.to(newRoom).emit("room:playerJoined", {
-      id: socket.id,
-      name: socket.data.playerName
-    });
+    // avisa outros da sala nova
+    socket.to(room).emit("player:joined", me);
   });
 
-  // --------------------------
-  // CHAT MESSAGE
-  // --------------------------
+  // setar nome
+  socket.on("player:setName", (name) => {
+    const me = players[socket.id];
+    if (!me) return;
+
+    me.name = String(name || "player").slice(0, 16);
+
+    socket.to(me.room).emit("player:update", me);
+  });
+
+  // receber estado (posição/direção/personagem)
+  socket.on("player:state", (state) => {
+    const me = players[socket.id];
+    if (!me) return;
+
+    if (typeof state.x === "number") me.x = state.x;
+    if (typeof state.y === "number") me.y = state.y;
+    if (typeof state.dir === "string") me.dir = state.dir;
+    if (typeof state.characterKey === "string") me.characterKey = state.characterKey;
+
+    socket.to(me.room).emit("player:moved", me);
+  });
+
+  // chat por sala
   socket.on("chat:send", (payload) => {
-    const msg = sanitizeText(payload?.msg);
+    const me = players[socket.id];
+    if (!me) return;
+
+    const msg = String(payload?.msg || "").trim().slice(0, 280);
     if (!msg) return;
 
-    const room = socket.data.room;
-
-    io.to(room).emit("chat:msg", {
+    io.to(me.room).emit("chat:msg", {
       id: socket.id,
-      name: socket.data.playerName,
+      name: me.name,
       msg,
       ts: Date.now(),
-      room
+      room: me.room,
     });
   });
 
-  // ==========================
-  // VOICE SIGNALING (WebRTC)
-  // ==========================
-  // O Socket.IO aqui só "conecta" as pessoas da mesma sala:
-  // - offer/answer/ice pra criar P2P entre players
-  // Depois a mídia vai direto (WebRTC).
-
-  socket.on("webrtc:offer", ({ to, offer }) => {
-    io.to(to).emit("webrtc:offer", {
-      from: socket.id,
-      name: socket.data.playerName,
-      offer
-    });
-  });
-
-  socket.on("webrtc:answer", ({ to, answer }) => {
-    io.to(to).emit("webrtc:answer", {
-      from: socket.id,
-      answer
-    });
-  });
-
-  socket.on("webrtc:ice", ({ to, candidate }) => {
-    io.to(to).emit("webrtc:ice", {
-      from: socket.id,
-      candidate
-    });
-  });
-
-  // lista de players na sala (para iniciar chamadas)
-  socket.on("room:peers", () => {
-    const room = socket.data.room;
-    const clients = io.sockets.adapter.rooms.get(room);
-    const ids = clients ? Array.from(clients) : [];
-
-    // remove ele mesmo
-    const peers = ids.filter((id) => id !== socket.id);
-
-    socket.emit("room:peersList", {
-      room,
-      peers
-    });
-  });
-
-  // --------------------------
-  // DISCONNECT
-  // --------------------------
   socket.on("disconnect", () => {
-    const room = socket.data.room;
-    socket.to(room).emit("room:playerLeft", { id: socket.id });
+    const me = players[socket.id];
+    if (!me) return;
+
+    socket.to(me.room).emit("player:left", socket.id);
+    delete players[socket.id];
   });
 });
 
-// ============================
-// START
-// ============================
 server.listen(PORT, () => {
   console.log("Server running on port:", PORT);
 });
